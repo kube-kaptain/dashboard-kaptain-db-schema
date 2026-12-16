@@ -1,0 +1,110 @@
+# Applies the schema before anything else in a deploy is changed.
+#
+# On an upgrade the database is there from the deploy before, and the new
+# schema goes in ahead of the api that needs it. On a first install there is
+# no database yet, so this finds none, says so and ends well, and the
+# postdeploy Job applies the schema once the database is up.
+#
+# The file's name is what makes it a prerequisite Job.
+apiVersion: batch/v1
+kind: Job
+metadata:
+  # Named for the version, so that each new schema version is a new Job and
+  # runs. A Job already in the cluster is not run again.
+  name: ${ProjectName}-prerequisite-${Version}
+  namespace: ${Environment}
+  labels:
+    app: ${ProjectName}
+    app.kubernetes.io/name: ${ProjectName}
+    app.kubernetes.io/version: "${Version}"
+    app.kubernetes.io/managed-by: Kaptain
+    app.kubernetes.io/part-of: ${ProductName}
+    kaptain.org/environment: ${Environment}
+    kaptain.org/product: ${ProductName}
+    kaptain.org/project-name: ${ProjectName}
+    kaptain.org/version: "${Version}"
+    kaptain.org/owner: kube-kaptain
+  annotations:
+    kubectl.kubernetes.io/default-container: default-app
+    # Always waited for, even where an environment turns waiting off for the
+    # rest of its Jobs: a deploy must not go on past a schema that failed.
+    kaptain.org/prerequisite-job-wait: "true"
+    kaptain.org/source-repository: kube-kaptain/dashboard-kaptain-db-schema
+    kaptain.org/generated-by: Hand-authored
+spec:
+  backoffLimit: 3
+  template:
+    metadata:
+      labels:
+        app: ${ProjectName}
+        app.kubernetes.io/name: ${ProjectName}
+        app.kubernetes.io/version: "${Version}"
+        app.kubernetes.io/managed-by: Kaptain
+        app.kubernetes.io/part-of: ${ProductName}
+        kaptain.org/environment: ${Environment}
+        kaptain.org/product: ${ProductName}
+        kaptain.org/project-name: ${ProjectName}
+        kaptain.org/version: "${Version}"
+        kaptain.org/owner: kube-kaptain
+      annotations:
+        kaptain.org/source-repository: kube-kaptain/dashboard-kaptain-db-schema
+        kaptain.org/generated-by: Hand-authored
+    spec:
+      restartPolicy: Never
+      automountServiceAccountToken: false
+      securityContext:
+        runAsNonRoot: true
+        runAsUser: 999
+        runAsGroup: 999
+      containers:
+        - name: default-app
+          image: ${DashboardKaptainDbSchema/EnvironmentDockerRegistryAndNamespace}/${DockerImageName}:${DockerTag}
+          imagePullPolicy: IfNotPresent
+          env:
+            - name: IF_NO_DATABASE
+              value: "skip"
+            - name: WAIT_SECONDS
+              value: "60"
+            - name: PGHOST
+              value: ${DashboardKaptainDbSchema/DatabaseHost}
+            - name: PGPORT
+              value: "5432"
+            - name: PGDATABASE
+              value: dashboard
+            # The user for schema changes. Only these Jobs log in as it.
+            - name: PGUSER
+              valueFrom:
+                secretKeyRef:
+                  name: ${DashboardKaptainDbSchema/DatabaseSecretName}
+                  key: schema-user
+            - name: PGPASSWORD
+              valueFrom:
+                secretKeyRef:
+                  name: ${DashboardKaptainDbSchema/DatabaseSecretName}
+                  key: schema-password
+            # The api's user, which the Job makes and keeps: it may read and
+            # write rows and nothing more.
+            - name: API_USER
+              valueFrom:
+                secretKeyRef:
+                  name: ${DashboardKaptainDbSchema/DatabaseSecretName}
+                  key: api-user
+            - name: API_PASSWORD
+              valueFrom:
+                secretKeyRef:
+                  name: ${DashboardKaptainDbSchema/DatabaseSecretName}
+                  key: api-password
+          securityContext:
+            allowPrivilegeEscalation: false
+            readOnlyRootFilesystem: true
+            capabilities:
+              drop:
+                - ALL
+          resources:
+            requests:
+              cpu: 50m
+              memory: 64Mi
+              ephemeral-storage: 16Mi
+            limits:
+              memory: 64Mi
+              ephemeral-storage: 16Mi
