@@ -1,0 +1,156 @@
+#!/usr/bin/env bash
+# SPDX-License-Identifier: MIT
+# Copyright (c) 2025-2026 Kaptain contributors (Fred Cooke)
+#
+# migrate - Bring the dashboard's database up to this image's schema.
+#
+# Applies, in order, each file in /migrations that the database has not had.
+# A migration is named for its number, 0001-initial.sql and so on, and is
+# applied whole or not at all. Which have been applied is kept in the
+# database, in the table schema_migrations. Running this again changes
+# nothing, and two running at once take turns.
+#
+# It runs twice in a deploy, as two Jobs:
+#
+#   Before anything else is changed (IF_NO_DATABASE=skip). On an upgrade the
+#   database is there from the deploy before, and the new schema goes in
+#   ahead of the api that needs it. On a first install there is no database
+#   yet, since nothing has been applied, and this says so and ends well.
+#
+#   After everything is in (IF_NO_DATABASE=fail). On a first install this is
+#   what applies the schema. On an upgrade there is nothing left to do.
+#
+# "No database" means its Service's name does not resolve. A name that
+# resolves and a server that will not answer is a database that is down,
+# which is a failure in either mode.
+#
+# It also keeps the api's user. The database has two:
+#
+#   The one this logs in as, which makes schema changes. Nothing else logs
+#   in as it.
+#
+#   The api's, which may read and write rows and nothing more: it cannot
+#   make, change or drop a table. This makes that user if it is not there,
+#   and on every run gives it the password it is handed and the rights it
+#   should have, so a changed password or a new table needs nothing but
+#   another run.
+#
+# Inputs (environment variables):
+#   PGHOST, PGPORT, PGDATABASE, PGUSER, PGPASSWORD - The database, as psql takes
+#                     them. The user is the one for schema changes
+#   API_USER        - The api's user. Whatever name is given is the one made
+#   API_PASSWORD    - The password to give the api's user
+#   IF_NO_DATABASE  - skip or fail (default: fail)
+#   WAIT_SECONDS    - How long to wait for the server to answer (default: 300)
+#   MIGRATIONS_DIR  - Where the migrations are (default: /migrations)
+#
+set -euo pipefail
+
+PGHOST="${PGHOST:?PGHOST is required}"
+PGPORT="${PGPORT:-5432}"
+PGDATABASE="${PGDATABASE:?PGDATABASE is required}"
+PGUSER="${PGUSER:?PGUSER is required}"
+IF_NO_DATABASE="${IF_NO_DATABASE:-fail}"
+WAIT_SECONDS="${WAIT_SECONDS:-300}"
+MIGRATIONS_DIR="${MIGRATIONS_DIR:-/migrations}"
+API_USER="${API_USER:?API_USER is required}"
+API_PASSWORD="${API_PASSWORD:?API_PASSWORD is required}"
+export PGHOST PGPORT PGDATABASE PGUSER API_PASSWORD
+
+if [[ "${API_USER}" == "${PGUSER}" ]]; then
+  echo "API_USER and PGUSER are both ${PGUSER}: the api must not be the user that makes schema changes" >&2
+  exit 2
+fi
+
+# Any number will do, so long as every migrate run uses the same one.
+ADVISORY_LOCK=4711001
+
+say() {
+  echo "$(date -u '+%Y-%m-%dT%H:%M:%SZ') $*"
+}
+
+if [[ "${IF_NO_DATABASE}" != "skip" && "${IF_NO_DATABASE}" != "fail" ]]; then
+  say "IF_NO_DATABASE must be skip or fail, and is: ${IF_NO_DATABASE}"
+  exit 2
+fi
+
+if ! getent hosts "${PGHOST}" > /dev/null 2>&1; then
+  if [[ "${IF_NO_DATABASE}" == "skip" ]]; then
+    say "No database at ${PGHOST} yet: nothing to migrate. The schema goes in once it is there."
+    exit 0
+  fi
+  say "No database at ${PGHOST}: the name does not resolve"
+  exit 1
+fi
+
+waited=0
+until pg_isready --quiet; do
+  if [[ ${waited} -ge ${WAIT_SECONDS} ]]; then
+    say "The database at ${PGHOST}:${PGPORT} did not answer in ${WAIT_SECONDS}s"
+    exit 1
+  fi
+  sleep 2
+  waited=$((waited + 2))
+done
+
+run_sql() {
+  psql --no-psqlrc --quiet --tuples-only --no-align -v ON_ERROR_STOP=1 "$@"
+}
+
+run_sql -c "create table if not exists schema_migrations (
+  version text primary key,
+  applied_at timestamptz not null default now()
+)"
+
+applied=0
+for migration in "${MIGRATIONS_DIR}"/[0-9][0-9][0-9][0-9]-*.sql; do
+  [[ -f "${migration}" ]] || continue
+  version="$(basename "${migration}" .sql)"
+
+  # One transaction: take the lock, look again now that it is held, apply,
+  # record. If anything fails nothing of this migration stays, and the lock
+  # goes with the transaction either way.
+  outcome=$(run_sql --single-transaction \
+    -v version="${version}" -v lock="${ADVISORY_LOCK}" -v migration="${migration}" <<'SQL'
+select pg_advisory_xact_lock(:lock);
+select not exists (select 1 from schema_migrations where version = :'version') as wanted \gset
+\if :wanted
+  \i :migration
+  insert into schema_migrations (version) values (:'version');
+  \echo applied
+\else
+  \echo already
+\endif
+SQL
+  )
+  if [[ "${outcome}" == *applied* ]]; then
+    say "Applied ${version}"
+    applied=$((applied + 1))
+  fi
+done
+
+# The api's user. The password is read by psql from the environment, so it
+# is on no command line. Rights on tables made later are given as they are
+# made, so a migration does not have to remember to.
+run_sql --single-transaction -v lock="${ADVISORY_LOCK}" -v api_user="${API_USER}" <<'SQL'
+select pg_advisory_xact_lock(:lock);
+\getenv api_password API_PASSWORD
+select not exists (select 1 from pg_roles where rolname = :'api_user') as missing \gset
+\if :missing
+  create role :"api_user" login;
+\endif
+alter role :"api_user" with login nosuperuser nocreatedb nocreaterole noreplication nobypassrls password :'api_password';
+grant connect on database :"DBNAME" to :"api_user";
+grant usage on schema public to :"api_user";
+revoke create on schema public from :"api_user";
+grant select, insert, update, delete on all tables in schema public to :"api_user";
+grant usage, select on all sequences in schema public to :"api_user";
+alter default privileges in schema public grant select, insert, update, delete on tables to :"api_user";
+alter default privileges in schema public grant usage, select on sequences to :"api_user";
+-- Which migrations have been applied is the api's to read, not to change.
+revoke insert, update, delete on schema_migrations from :"api_user";
+SQL
+say "The api's user ${API_USER} has its password and its rights"
+
+latest=$(run_sql -c "select coalesce(max(version), 'none') from schema_migrations")
+say "Schema is at ${latest} (${applied} applied this run)"

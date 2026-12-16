@@ -1,0 +1,109 @@
+# Applies the schema after everything else in a deploy is in.
+#
+# On a first install this is what applies it: the prerequisite Job ran before
+# there was a database. On an upgrade the prerequisite Job has already done
+# it, and this finds nothing left to do.
+#
+# The file's name is what makes it a postdeploy Job.
+apiVersion: batch/v1
+kind: Job
+metadata:
+  # Named for the version, so that each new schema version is a new Job and
+  # runs. A Job already in the cluster is not run again.
+  name: ${ProjectName}-postdeploy-${Version}
+  namespace: ${Environment}
+  labels:
+    app: ${ProjectName}
+    app.kubernetes.io/name: ${ProjectName}
+    app.kubernetes.io/version: "${Version}"
+    app.kubernetes.io/managed-by: Kaptain
+    app.kubernetes.io/part-of: ${ProductName}
+    kaptain.org/environment: ${Environment}
+    kaptain.org/product: ${ProductName}
+    kaptain.org/project-name: ${ProjectName}
+    kaptain.org/version: "${Version}"
+    kaptain.org/owner: kube-kaptain
+  annotations:
+    kubectl.kubernetes.io/default-container: default-app
+    # Always waited for, even where an environment turns waiting off for the
+    # rest of its Jobs: a deploy must not go on past a schema that failed.
+    kaptain.org/postdeploy-job-wait: "true"
+    kaptain.org/source-repository: kube-kaptain/dashboard-kaptain-db-schema
+    kaptain.org/generated-by: Hand-authored
+spec:
+  backoffLimit: 3
+  template:
+    metadata:
+      labels:
+        app: ${ProjectName}
+        app.kubernetes.io/name: ${ProjectName}
+        app.kubernetes.io/version: "${Version}"
+        app.kubernetes.io/managed-by: Kaptain
+        app.kubernetes.io/part-of: ${ProductName}
+        kaptain.org/environment: ${Environment}
+        kaptain.org/product: ${ProductName}
+        kaptain.org/project-name: ${ProjectName}
+        kaptain.org/version: "${Version}"
+        kaptain.org/owner: kube-kaptain
+      annotations:
+        kaptain.org/source-repository: kube-kaptain/dashboard-kaptain-db-schema
+        kaptain.org/generated-by: Hand-authored
+    spec:
+      restartPolicy: Never
+      automountServiceAccountToken: false
+      securityContext:
+        runAsNonRoot: true
+        runAsUser: 999
+        runAsGroup: 999
+      containers:
+        - name: default-app
+          image: ${DashboardKaptainDbSchema/EnvironmentDockerRegistryAndNamespace}/${DockerImageName}:${DockerTag}
+          imagePullPolicy: IfNotPresent
+          env:
+            - name: IF_NO_DATABASE
+              value: "fail"
+            - name: WAIT_SECONDS
+              value: "300"
+            - name: PGHOST
+              value: ${DashboardKaptainDbSchema/DatabaseHost}
+            - name: PGPORT
+              value: "5432"
+            - name: PGDATABASE
+              value: dashboard
+            # The user for schema changes. Only these Jobs log in as it.
+            - name: PGUSER
+              valueFrom:
+                secretKeyRef:
+                  name: ${DashboardKaptainDbSchema/DatabaseSecretName}
+                  key: schema-user
+            - name: PGPASSWORD
+              valueFrom:
+                secretKeyRef:
+                  name: ${DashboardKaptainDbSchema/DatabaseSecretName}
+                  key: schema-password
+            # The api's user, which the Job makes and keeps: it may read and
+            # write rows and nothing more.
+            - name: API_USER
+              valueFrom:
+                secretKeyRef:
+                  name: ${DashboardKaptainDbSchema/DatabaseSecretName}
+                  key: api-user
+            - name: API_PASSWORD
+              valueFrom:
+                secretKeyRef:
+                  name: ${DashboardKaptainDbSchema/DatabaseSecretName}
+                  key: api-password
+          securityContext:
+            allowPrivilegeEscalation: false
+            readOnlyRootFilesystem: true
+            capabilities:
+              drop:
+                - ALL
+          resources:
+            requests:
+              cpu: 50m
+              memory: 64Mi
+              ephemeral-storage: 16Mi
+            limits:
+              memory: 64Mi
+              ephemeral-storage: 16Mi
