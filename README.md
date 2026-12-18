@@ -1,3 +1,3 @@
 # Dashboard Kaptain Db Schema
 
-The dashboard's Postgres schema. Versioned migrations, applied by a Prerequisite Job.
+The dashboard's PostgreSQL schema migrations, applied by a Prerequisite Job.
