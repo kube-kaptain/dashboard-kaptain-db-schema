@@ -74,24 +74,24 @@ spec:
             - name: PGUSER
               valueFrom:
                 secretKeyRef:
-                  name: ${DashboardKaptainDbSchema/DatabaseSecretName}
+                  name: ${ProjectName}
                   key: schema-user
             - name: PGPASSWORD
               valueFrom:
                 secretKeyRef:
-                  name: ${DashboardKaptainDbSchema/DatabaseSecretName}
+                  name: ${ProjectName}
                   key: schema-password
             # The api's user, which the Job makes and keeps: it may read and
             # write rows and nothing more.
             - name: API_USER
               valueFrom:
                 secretKeyRef:
-                  name: ${DashboardKaptainDbSchema/DatabaseSecretName}
+                  name: ${ProjectName}
                   key: api-user
             - name: API_PASSWORD
               valueFrom:
                 secretKeyRef:
-                  name: ${DashboardKaptainDbSchema/DatabaseSecretName}
+                  name: ${ProjectName}
                   key: api-password
           securityContext:
             allowPrivilegeEscalation: false
