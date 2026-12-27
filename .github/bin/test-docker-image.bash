@@ -15,6 +15,11 @@
 #   - every migration applies to an empty database
 #   - a second run applies nothing, and ends well
 #   - the tables the migrations make are there
+#   - a database left at the first migration, with reports in it that hold
+#     current use, is brought to the latest: every reading is kept with the
+#     moment it was read, no stored report holds use any more and nothing
+#     else in them is touched, and a report with use in it is refused from
+#     then on
 #   - with no database to be found, it ends well when told to skip and fails
 #     when told to fail
 #
@@ -25,12 +30,14 @@
 #   DOCKER_IMAGE_FULL_URI - The image built, without its platform suffix
 #   DOCKER_PLATFORM       - The platforms built, comma separated
 #   IMAGE_BUILD_COMMAND   - podman or docker (default: docker)
+#   OUTPUT_SUB_PATH       - Build output directory (default: kaptain-out)
 #
 set -euo pipefail
 
 DOCKER_IMAGE_FULL_URI="${DOCKER_IMAGE_FULL_URI:?DOCKER_IMAGE_FULL_URI is required}"
 DOCKER_PLATFORM="${DOCKER_PLATFORM:?DOCKER_PLATFORM is required}"
 IMAGE_BUILD_COMMAND="${IMAGE_BUILD_COMMAND:-docker}"
+OUTPUT_SUB_PATH="${OUTPUT_SUB_PATH:-kaptain-out}"
 
 WANTED_USER="999:999"
 SERVER_NAME="dashboard-kaptain-db-schema-test-$$"
@@ -41,7 +48,10 @@ SCHEMA_TEST_USER="schema_changes_for_this_test"
 API_TEST_USER="rows-only for this test"
 API_TEST_PASSWORD="the-api-user-only-for-this-test"
 API_CHANGED_PASSWORD="the-api-user-after-a-change"
-EXPECTED_TABLES="environment schema_migrations snapshot"
+EXPECTED_TABLES="environment reading schema_migrations snapshot"
+# A second database on the same server, for bringing one that already holds
+# reports from the first migration to the latest.
+EARLIER_DATABASE="left_at_the_first_migration"
 
 case "$(uname -m)" in
   x86_64|amd64) native_platform="linux/amd64" ;;
@@ -82,6 +92,50 @@ as_api() {
     psql --host="${address}" --username="${API_TEST_USER}" --dbname=dashboard --no-psqlrc -v ON_ERROR_STOP=1 -Atc "$2" 2>&1
 }
 
+# Run migrate against the earlier database. Given a folder of this
+# machine's, only the migrations in it are applied, which is how a database
+# is left at an earlier one.
+#   migrate_earlier <image> [folder of migrations]
+migrate_earlier() {
+  local only=()
+  if [[ -n "${2:-}" ]]; then
+    only=(-v "$2:/only-these-migrations:ro" -e MIGRATIONS_DIR=/only-these-migrations)
+  fi
+  "${IMAGE_BUILD_COMMAND}" run --rm \
+    --network "container:${SERVER_NAME}" \
+    --read-only --cap-drop ALL --security-opt no-new-privileges \
+    -e PGHOST=127.0.0.1 -e PGPORT=5432 -e PGDATABASE="${EARLIER_DATABASE}" -e PGUSER="${SCHEMA_TEST_USER}" \
+    -e PGPASSWORD="${TEST_PASSWORD}" -e API_USER="${API_TEST_USER}" -e API_PASSWORD="${API_TEST_PASSWORD}" \
+    -e IF_NO_DATABASE=fail -e WAIT_SECONDS=60 \
+    ${only[@]+"${only[@]}"} \
+    "$1"
+}
+
+# In the earlier database, as the user for schema changes: one statement, or
+# with no statement whatever is given on standard input.
+#   in_earlier [statement]
+in_earlier() {
+  if [[ $# -gt 0 ]]; then
+    "${IMAGE_BUILD_COMMAND}" exec -e PGPASSWORD="${TEST_PASSWORD}" "${SERVER_NAME}" \
+      psql --host=127.0.0.1 --username="${SCHEMA_TEST_USER}" --dbname="${EARLIER_DATABASE}" --no-psqlrc \
+      -v ON_ERROR_STOP=1 -Atc "$1" 2>&1
+  else
+    "${IMAGE_BUILD_COMMAND}" exec -i -e PGPASSWORD="${TEST_PASSWORD}" "${SERVER_NAME}" \
+      psql --host=127.0.0.1 --username="${SCHEMA_TEST_USER}" --dbname="${EARLIER_DATABASE}" --no-psqlrc --quiet \
+      -v ON_ERROR_STOP=1 -At -f - 2>&1
+  fi
+}
+
+# In the earlier database, as the api's user, whatever is given on standard
+# input.
+api_in_earlier() {
+  local address
+  address=$("${IMAGE_BUILD_COMMAND}" exec "${SERVER_NAME}" hostname -i | awk '{ print $1 }')
+  "${IMAGE_BUILD_COMMAND}" exec -i -e PGPASSWORD="${API_TEST_PASSWORD}" -e PGCONNECT_TIMEOUT=10 "${SERVER_NAME}" \
+    psql --host="${address}" --username="${API_TEST_USER}" --dbname="${EARLIER_DATABASE}" --no-psqlrc --quiet \
+    -v ON_ERROR_STOP=1 -At -f - 2>&1
+}
+
 IFS=',' read -ra platforms <<< "${DOCKER_PLATFORM}"
 for platform in "${platforms[@]}"; do
   platform_suffix="${platform//\//-}"
@@ -115,9 +169,11 @@ for platform in "${platforms[@]}"; do
     --entrypoint docker-entrypoint.sh "${test_image}" postgres > /dev/null
 
   first=$(migrate "${test_image}" fail 127.0.0.1) || fail "the migrations did not apply to an empty database: ${first}"
-  if [[ "${first}" != *"Applied 0001-initial"* ]]; then
-    fail "the first run did not say it applied 0001-initial: ${first}"
-  fi
+  for applied in 0001-initial 0002-readings; do
+    if [[ "${first}" != *"Applied ${applied}"* ]]; then
+      fail "the first run did not say it applied ${applied}: ${first}"
+    fi
+  done
   echo "  applies to an empty database: $(tail -n 1 <<< "${first}")"
 
   second=$(migrate "${test_image}" fail 127.0.0.1) || fail "a second run failed: ${second}"
@@ -136,8 +192,9 @@ for platform in "${platforms[@]}"; do
 
   # The api's user: rows are its to read and write, and the schema is not
   # its to touch.
-  rows=$(as_api "${API_TEST_PASSWORD}" "select count(*) from snapshot") || fail "the api's user cannot read rows: ${rows}"
-  written=$(as_api "${API_TEST_PASSWORD}" "begin; delete from snapshot; delete from environment; rollback; select 'ok'") \
+  rows=$(as_api "${API_TEST_PASSWORD}" "select (select count(*) from snapshot) + (select count(*) from reading)") \
+    || fail "the api's user cannot read rows: ${rows}"
+  written=$(as_api "${API_TEST_PASSWORD}" "begin; delete from reading; delete from snapshot; delete from environment; rollback; select 'ok'") \
     || fail "the api's user cannot write rows: ${written}"
   echo "  the api's user, named '${API_TEST_USER}' as asked, reads and writes rows"
 
@@ -155,6 +212,155 @@ for platform in "${platforms[@]}"; do
     fi
   done
   echo "  the api's user cannot change the schema, the record of migrations, or any user"
+
+  # A database left at the first migration, holding reports with current use
+  # in them, as every database did before readings were kept apart. Two
+  # stretches of one environment, and a third report with no pods at all.
+  work_dir="$(pwd)/${OUTPUT_SUB_PATH}/test-docker-image/${platform_suffix}"
+  mkdir -p "${work_dir}/first-only"
+  cp src/docker/migrations/0001-initial.sql "${work_dir}/first-only/"
+
+  made=$("${IMAGE_BUILD_COMMAND}" exec -e PGPASSWORD="${TEST_PASSWORD}" "${SERVER_NAME}" \
+    psql --host=127.0.0.1 --username="${SCHEMA_TEST_USER}" --dbname=dashboard --no-psqlrc -v ON_ERROR_STOP=1 \
+    -c "create database ${EARLIER_DATABASE}" 2>&1) || fail "could not make a second database: ${made}"
+  left=$(migrate_earlier "${test_image}" "${work_dir}/first-only") || fail "the first migration alone did not apply: ${left}"
+  if [[ "${left}" != *"Applied 0001-initial"* || "${left}" == *"0002-readings"* ]]; then
+    fail "the earlier database was not left at the first migration: ${left}"
+  fi
+
+  cat > "${work_dir}/reports-with-use.sql" <<'SQL'
+insert into environment (name, kind, agent_version, sample_period_seconds, retention_days, first_report_at, last_report_at)
+values ('run-shop-test', 'environment', '1.3', 60, 21, '2026-12-10T09:20:00Z', '2026-12-10T09:33:00Z');
+
+insert into snapshot (environment, first_seen, last_seen, state_hash, report) values
+('run-shop-test', '2026-12-10T09:20:00Z', '2026-12-10T09:20:00Z', 'no-pods', $json$
+{ "apiVersion": "kaptain.org/dashboard-report/1.3", "observedAt": "2026-12-10T09:20:00Z",
+  "environment": { "name": "run-shop-test", "kind": "environment", "version": "1.7.0" },
+  "units": [] }
+$json$),
+('run-shop-test', '2026-12-10T09:30:00Z', '2026-12-10T09:31:00Z', 'first', $json$
+{ "apiVersion": "kaptain.org/dashboard-report/1.3", "observedAt": "2026-12-10T09:31:00Z",
+  "environment": { "name": "run-shop-test", "kind": "environment", "version": "1.8.0" },
+  "units": [ { "kind": "product", "name": "shop-product", "workloads": [
+    { "kind": "Deployment", "name": "shop-web", "found": true, "pods": [
+      { "name": "web-a", "phase": "Running", "ready": true, "restarts": 0, "resources": {
+          "cpu": { "request": 250, "limit": 1000, "use": 180 },
+          "memory": { "request": 268435456, "use": 301989888 },
+          "disk": { "request": 104857600 } } },
+      { "name": "web-b", "phase": "Running", "ready": true, "restarts": 0, "resources": { "cpu": { "request": 250 } } },
+      { "name": "web-c", "phase": "Running", "ready": true, "restarts": 0, "resources": { "cpu": { "use": 7 } } },
+      { "name": "web-d", "phase": "Pending", "ready": false, "restarts": 0 } ] },
+    { "kind": "Deployment", "name": "shop-worker", "found": false } ] } ],
+  "orphans": [ { "kind": "Pod", "name": "debug-shell", "found": true, "pods": [
+    { "name": "debug-shell", "phase": "Running", "ready": true, "restarts": 0, "resources": { "memory": { "use": 1048576 } } } ] } ] }
+$json$),
+('run-shop-test', '2026-12-10T09:32:00Z', '2026-12-10T09:33:00Z', 'second', $json$
+{ "apiVersion": "kaptain.org/dashboard-report/1.3", "observedAt": "2026-12-10T09:33:00Z",
+  "environment": { "name": "run-shop-test", "kind": "environment", "version": "1.8.0" },
+  "units": [ { "kind": "product", "name": "shop-product", "workloads": [
+    { "kind": "Deployment", "name": "shop-web", "found": true, "pods": [
+      { "name": "web-a", "phase": "Running", "ready": true, "restarts": 1, "resources": {
+          "cpu": { "request": 250, "limit": 1000, "use": 220 },
+          "memory": { "request": 268435456, "use": 311000000 } } } ] } ] } ] }
+$json$);
+SQL
+  loaded=$(in_earlier < "${work_dir}/reports-with-use.sql") || fail "could not put reports in the earlier database: ${loaded}"
+
+  brought=$(migrate_earlier "${test_image}") || fail "a database holding reports was not brought to the latest: ${brought}"
+  if [[ "${brought}" != *"Applied 0002-readings"* ]]; then
+    fail "bringing the earlier database to the latest did not apply 0002-readings: ${brought}"
+  fi
+
+  # Every reading that was there, each timed at the last report of its
+  # stretch, which is when it was read. A pod with no use has no reading.
+  wanted_readings="09:31 debug-shell - 1048576, 09:31 web-a 180 301989888, 09:31 web-c 7 -, 09:33 web-a 220 311000000"
+  readings=$(in_earlier "select string_agg(to_char(observed_at at time zone 'UTC', 'HH24:MI') || ' ' || pod || ' ' || coalesce(cpu::text, '-') || ' ' || coalesce(memory::text, '-'), ', ' order by observed_at, pod) from reading") \
+    || fail "could not read the readings: ${readings}"
+  if [[ "${readings}" != "${wanted_readings}" ]]; then
+    fail "the readings kept are '${readings}', and should be '${wanted_readings}'"
+  fi
+
+  # No stored report holds use any more, and nothing else in them changed.
+  holding=$(in_earlier "select count(*) from snapshot where report::text like '%\"use\"%'") || fail "could not look for use in the reports: ${holding}"
+  if [[ "${holding}" != "0" ]]; then
+    fail "${holding} stored report(s) still hold use"
+  fi
+  cat > "${work_dir}/reports-wanted.sql" <<'SQL'
+select case when report = $json$
+{ "apiVersion": "kaptain.org/dashboard-report/1.3", "observedAt": "2026-12-10T09:20:00Z",
+  "environment": { "name": "run-shop-test", "kind": "environment", "version": "1.7.0" },
+  "units": [] }
+$json$::jsonb then 'same' else 'the report with no pods became: ' || report::text end
+from snapshot where state_hash = 'no-pods';
+
+select case when report = $json$
+{ "apiVersion": "kaptain.org/dashboard-report/1.3", "observedAt": "2026-12-10T09:31:00Z",
+  "environment": { "name": "run-shop-test", "kind": "environment", "version": "1.8.0" },
+  "units": [ { "kind": "product", "name": "shop-product", "workloads": [
+    { "kind": "Deployment", "name": "shop-web", "found": true, "pods": [
+      { "name": "web-a", "phase": "Running", "ready": true, "restarts": 0, "resources": {
+          "cpu": { "request": 250, "limit": 1000 },
+          "memory": { "request": 268435456 },
+          "disk": { "request": 104857600 } } },
+      { "name": "web-b", "phase": "Running", "ready": true, "restarts": 0, "resources": { "cpu": { "request": 250 } } },
+      { "name": "web-c", "phase": "Running", "ready": true, "restarts": 0, "resources": { "cpu": {} } },
+      { "name": "web-d", "phase": "Pending", "ready": false, "restarts": 0 } ] },
+    { "kind": "Deployment", "name": "shop-worker", "found": false } ] } ],
+  "orphans": [ { "kind": "Pod", "name": "debug-shell", "found": true, "pods": [
+    { "name": "debug-shell", "phase": "Running", "ready": true, "restarts": 0, "resources": { "memory": {} } } ] } ] }
+$json$::jsonb then 'same' else 'the first stretch became: ' || report::text end
+from snapshot where state_hash = 'first';
+SQL
+  kept=$(in_earlier < "${work_dir}/reports-wanted.sql") || fail "could not compare the reports: ${kept}"
+  if [[ "${kept}" != "same"$'\n'"same" ]]; then
+    fail "a stored report changed in more than its use: ${kept}"
+  fi
+  echo "  a database holding reports is brought to the latest: ${readings}"
+  echo "  and its reports hold no use and are otherwise as they were"
+
+  # From then on a report with use in it is refused, for a pod of a
+  # workload and for one nothing owns, and one without is taken.
+  held=$(in_earlier "select convalidated from pg_constraint where conname = 'snapshot_report_holds_no_use'") || fail "could not read the check: ${held}"
+  if [[ "${held}" != "t" ]]; then
+    fail "the check on stored reports is not held to every row: ${held}"
+  fi
+  cat > "${work_dir}/refused-in-a-workload.sql" <<'SQL'
+insert into snapshot (environment, first_seen, last_seen, state_hash, report) values
+('run-shop-test', '2026-12-10T09:40:00Z', '2026-12-10T09:40:00Z', 'refused', $json$
+{ "units": [ { "kind": "product", "name": "shop-product", "workloads": [ { "kind": "Deployment", "name": "shop-web", "found": true,
+  "pods": [ { "name": "web-a", "resources": { "memory": { "use": 5 } } } ] } ] } ] }
+$json$);
+SQL
+  cat > "${work_dir}/refused-in-an-orphan.sql" <<'SQL'
+update snapshot set report = $json$
+{ "units": [], "orphans": [ { "kind": "Pod", "name": "debug-shell", "found": true,
+  "pods": [ { "name": "debug-shell", "resources": { "cpu": { "use": 5 } } } ] } ] }
+$json$ where state_hash = 'no-pods';
+SQL
+  cat > "${work_dir}/taken.sql" <<'SQL'
+begin;
+insert into snapshot (environment, first_seen, last_seen, state_hash, report) values
+('run-shop-test', '2026-12-10T09:40:00Z', '2026-12-10T09:40:00Z', 'taken', $json$
+{ "units": [ { "kind": "product", "name": "shop-product", "workloads": [ { "kind": "Deployment", "name": "shop-web", "found": true,
+  "pods": [ { "name": "web-a", "resources": { "cpu": { "request": 250 }, "memory": {} } } ] } ] } ] }
+$json$);
+insert into reading (environment, observed_at, pod, cpu, memory) values ('run-shop-test', '2026-12-10T09:40:00Z', 'web-a', 190, null);
+rollback;
+select 'ok';
+SQL
+  for refused in refused-in-a-workload refused-in-an-orphan; do
+    if said=$(api_in_earlier < "${work_dir}/${refused}.sql"); then
+      fail "a report with use in it was stored (${refused}): ${said}"
+    fi
+    if [[ "${said}" != *"snapshot_report_holds_no_use"* ]]; then
+      fail "a report with use in it was turned away for another reason (${refused}): ${said}"
+    fi
+  done
+  taken=$(api_in_earlier < "${work_dir}/taken.sql") || fail "a report without use, and its reading, were not taken: ${taken}"
+  if [[ "${taken}" != "ok" ]]; then
+    fail "a report without use, and its reading, were not taken: ${taken}"
+  fi
+  echo "  from then on a report with use in it is refused, and one without is taken with its reading"
 
   if as_api "not-the-password" "select 1" > /dev/null; then
     fail "the api's user got in with the wrong password"

@@ -39,3 +39,16 @@ to the new values.
 | `DashboardKaptainDbSchema/EnvironmentDockerRegistryAndNamespace` | `ghcr.io/kube-kaptain` | Where the image is pulled from        |
 
 Both Jobs (pre and post) share the same resource settings.
+
+
+## Migrations
+
+| Migration       | What it does                                                             |
+|-----------------|--------------------------------------------------------------------------|
+| `0001-initial`  | Environments, and the stretches of state each has reported               |
+| `0002-readings` | Each pod's CPU and memory use, kept apart from state, one per report     |
+
+`0002-readings` moves the use that stored reports held into readings of its
+own, and from then on refuses a stored report with use in it. An api from
+before it has its reports refused, so deploy it with the api that goes with
+it.
