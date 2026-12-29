@@ -169,7 +169,7 @@ for platform in "${platforms[@]}"; do
     --entrypoint docker-entrypoint.sh "${test_image}" postgres > /dev/null
 
   first=$(migrate "${test_image}" fail 127.0.0.1) || fail "the migrations did not apply to an empty database: ${first}"
-  for applied in 0001-initial 0002-readings; do
+  for applied in 0001-initial 0002-readings 0003-disk-readings; do
     if [[ "${first}" != *"Applied ${applied}"* ]]; then
       fail "the first run did not say it applied ${applied}: ${first}"
     fi
@@ -337,18 +337,49 @@ update snapshot set report = $json$
   "pods": [ { "name": "debug-shell", "resources": { "cpu": { "use": 5 } } } ] } ] }
 $json$ where state_hash = 'no-pods';
 SQL
+  cat > "${work_dir}/refused-disk-in-a-workload.sql" <<'SQL'
+insert into snapshot (environment, first_seen, last_seen, state_hash, report) values
+('run-shop-test', '2026-12-10T09:40:00Z', '2026-12-10T09:40:00Z', 'refused', $json$
+{ "units": [ { "kind": "product", "name": "shop-product", "workloads": [ { "kind": "Deployment", "name": "shop-web", "found": true,
+  "pods": [ { "name": "web-a", "resources": { "disk": { "request": 104857600, "use": 5 } } } ] } ] } ] }
+$json$);
+SQL
+  cat > "${work_dir}/refused-volume-in-a-workload.sql" <<'SQL'
+insert into snapshot (environment, first_seen, last_seen, state_hash, report) values
+('run-shop-test', '2026-12-10T09:40:00Z', '2026-12-10T09:40:00Z', 'refused', $json$
+{ "units": [ { "kind": "product", "name": "shop-product", "workloads": [ { "kind": "StatefulSet", "name": "shop-search", "found": true,
+  "pods": [ { "name": "shop-search-0", "resources": { "disk": { "volume": 10737418240, "volumeUse": 5 } } } ] } ] } ] }
+$json$);
+SQL
+  cat > "${work_dir}/refused-volume-in-an-orphan.sql" <<'SQL'
+update snapshot set report = $json$
+{ "units": [], "orphans": [ { "kind": "Pod", "name": "debug-shell", "found": true,
+  "pods": [ { "name": "debug-shell", "resources": { "disk": { "volumeUse": 5 } } } ] } ] }
+$json$ where state_hash = 'no-pods';
+SQL
   cat > "${work_dir}/taken.sql" <<'SQL'
 begin;
 insert into snapshot (environment, first_seen, last_seen, state_hash, report) values
 ('run-shop-test', '2026-12-10T09:40:00Z', '2026-12-10T09:40:00Z', 'taken', $json$
 { "units": [ { "kind": "product", "name": "shop-product", "workloads": [ { "kind": "Deployment", "name": "shop-web", "found": true,
-  "pods": [ { "name": "web-a", "resources": { "cpu": { "request": 250 }, "memory": {} } } ] } ] } ] }
+  "pods": [ { "name": "web-a", "resources": { "cpu": { "request": 250 }, "memory": {}, "disk": { "request": 104857600, "volume": 10737418240 } } } ] } ] } ] }
 $json$);
 insert into reading (environment, observed_at, pod, cpu, memory) values ('run-shop-test', '2026-12-10T09:40:00Z', 'web-a', 190, null);
+insert into reading (environment, observed_at, pod, disk) values ('run-shop-test', '2026-12-10T09:40:00Z', 'web-disk-only', 31457280);
+insert into reading (environment, observed_at, pod, volume) values ('run-shop-test', '2026-12-10T09:40:00Z', 'web-volume-only', 4294967296);
 rollback;
 select 'ok';
 SQL
-  for refused in refused-in-a-workload refused-in-an-orphan; do
+  cat > "${work_dir}/refused-reading-of-nothing.sql" <<'SQL'
+insert into reading (environment, observed_at, pod) values ('run-shop-test', '2026-12-10T09:40:00Z', 'web-a');
+SQL
+  if said=$(api_in_earlier < "${work_dir}/refused-reading-of-nothing.sql"); then
+    fail "a reading with no figure in it was kept: ${said}"
+  fi
+  if [[ "${said}" != *"reading_holds_a_figure"* ]]; then
+    fail "a reading with no figure in it was turned away for another reason: ${said}"
+  fi
+  for refused in refused-in-a-workload refused-in-an-orphan refused-disk-in-a-workload refused-volume-in-a-workload refused-volume-in-an-orphan; do
     if said=$(api_in_earlier < "${work_dir}/${refused}.sql"); then
       fail "a report with use in it was stored (${refused}): ${said}"
     fi
@@ -360,7 +391,7 @@ SQL
   if [[ "${taken}" != "ok" ]]; then
     fail "a report without use, and its reading, were not taken: ${taken}"
   fi
-  echo "  from then on a report with use in it is refused, and one without is taken with its reading"
+  echo "  from then on a report with use in it is refused, disk and volume use too, and one without is taken with its readings"
 
   if as_api "not-the-password" "select 1" > /dev/null; then
     fail "the api's user got in with the wrong password"
